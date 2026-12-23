@@ -77,6 +77,12 @@ cargo build --release
 ```
 *(N'oubliez pas de placer `ffmpeg` et `yt-dlp` à côté de l'exécutable généré avant de le lancer).*
 
+### Créer l'installateur Windows
+
+1. Installez [Inno Setup 6](https://jrsoftware.org/isinfo.php).
+2. Placez `yt-dlp.exe`, `ffmpeg.exe` et la licence de FFmpeg (renommée `ffmpeg-LICENSE.txt`) dans `target/release/`, à côté de `spotflamer.exe`.
+3. Lancez `iscc installer\spotflamer.iss`. L'installateur est créé dans `dist/`.
+
 ---
 
 ## 📜 Architecture (Sous le capot)

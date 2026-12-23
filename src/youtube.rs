@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 use tokio::process::Command;
 use tracing::{debug, warn};
 
+/// How many different videos to try for one track.
+const MAX_CANDIDATES: usize = 3;
+/// How much worse than the best match a fallback video may score.
+const MAX_FALLBACK_SCORE_GAP: i32 = 10;
+
 fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
     let mut std_cmd = std::process::Command::new(program);
     #[cfg(target_os = "windows")]
@@ -83,7 +88,7 @@ pub struct YtDownloadResult {
 pub fn parse_youtube_url(input: &str) -> Option<String> {
     let input = input.trim();
     let re = regex::Regex::new(
-        r"(?:youtube\.com/watch\?v=|youtu\.be/|youtube\.com/embed/|youtube\.com/v/)([A-Za-z0-9_-]{11})",
+        r"(?:youtube\.com/(?:watch\?(?:[^#\s]*&)?v=|embed/|v/|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})",
     )
     .ok()?;
     re.captures(input).map(|c| c[1].to_string())
@@ -98,6 +103,7 @@ pub async fn search_and_download(
     title: &str,
     expected_duration_secs: f64,
     output_dir: &Path,
+    on_download: impl Fn(),
 ) -> Result<YtDownloadResult, String> {
     let exe = get_ytdlp_path();
 
@@ -145,40 +151,56 @@ pub async fn search_and_download(
         ));
     }
 
-    // Score each result
-    let mut best: Option<(i32, &YtdlpEntry)> = None;
-    for entry in &all_entries {
-        let score = score_entry(entry, artist, title, expected_duration_secs);
-        debug!(
-            "  score={score:+4} | {} | dur={:?}s | {}",
-            entry.id, entry.duration, entry.title
-        );
-        if best.is_none() || score > best.as_ref().map(|b| b.0).unwrap_or(i32::MIN) {
-            best = Some((score, entry));
-        }
-    }
+    // Score each result, best first (stable sort: YouTube's order breaks ties)
+    let mut scored: Vec<(i32, &YtdlpEntry)> = all_entries
+        .iter()
+        .map(|entry| {
+            let score = score_entry(entry, artist, title, expected_duration_secs);
+            debug!(
+                "  score={score:+4} | {} | dur={:?}s | {}",
+                entry.id, entry.duration, entry.title
+            );
+            (score, entry)
+        })
+        .collect();
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
 
-    let (best_score, chosen) = best.ok_or("Aucun résultat à scorer")?;
+    let best_score = scored[0].0;
     if best_score < -30 {
         return Err(format!(
             "Pas de bon match YouTube pour \"{artist} - {title}\" (score: {best_score})"
         ));
     }
 
-    let video_url = chosen
-        .webpage_url
-        .clone()
-        .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={}", chosen.id));
+    on_download();
 
-    debug!("Selected: {} (score {best_score})", chosen.title);
+    // If YouTube keeps refusing the best video, fall back to one that matches almost as well
+    let mut last_error = String::new();
+    for (score, entry) in scored
+        .iter()
+        .take_while(|(score, _)| *score >= best_score - MAX_FALLBACK_SCORE_GAP)
+        .take(MAX_CANDIDATES)
+    {
+        let video_url = entry
+            .webpage_url
+            .clone()
+            .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={}", entry.id));
+        debug!("Selected: {} (score {score})", entry.title);
 
-    download_audio(&exe, &video_url, output_dir, &chosen.id).await?;
-    let downloaded = find_downloaded_file(output_dir, &chosen.id)?;
-
-    Ok(YtDownloadResult {
-        file_path: downloaded,
-        video_title: chosen.title.clone(),
-    })
+        match download_audio(&exe, &video_url, output_dir, &entry.id).await {
+            Ok(()) => {
+                return Ok(YtDownloadResult {
+                    file_path: find_downloaded_file(output_dir, &entry.id)?,
+                    video_title: entry.title.clone(),
+                });
+            }
+            Err(e) => {
+                warn!("Download of {} failed: {e}", entry.id);
+                last_error = e;
+            }
+        }
+    }
+    Err(last_error)
 }
 
 pub async fn download_direct(
@@ -188,7 +210,7 @@ pub async fn download_direct(
     let exe = get_ytdlp_path();
 
     let output = hidden_command(&exe)
-        .args(["--dump-json", "--no-warnings", "--extractor-args", "youtube:player_client=default,ios", video_url])
+        .args(["--dump-json", "--no-playlist", "--no-warnings", "--extractor-args", "youtube:player_client=default,ios", video_url])
         .output()
         .await
         .map_err(|e| format!("Impossible de lancer yt-dlp: {e}"))?;
@@ -254,27 +276,44 @@ fn score_entry(entry: &YtdlpEntry, artist: &str, title: &str, expected_dur: f64)
     score
 }
 
+/// Downloads the audio, retrying when YouTube answers 403.
+///
+/// Those refusals are intermittent and tied to the media URL, so each attempt
+/// runs yt-dlp again to obtain a fresh one, with different client settings.
 async fn download_audio(exe: &Path, video_url: &str, output_dir: &Path, video_id: &str) -> Result<(), String> {
     let output_template = output_dir.join(format!("{video_id}.%(ext)s"));
+    // (delay before the attempt in seconds, extra yt-dlp arguments)
+    let attempts: [(u64, &[&str]); 3] = [
+        (0, &["--extractor-args", "youtube:player_client=default,ios"]),
+        (2, &[]),
+        // Unlocks other YouTube clients when Node.js is installed, ignored otherwise
+        (5, &["--js-runtimes", "node"]),
+    ];
 
-    let output = hidden_command(exe)
-        .args([
-            "-f", "bestaudio",
-            "--no-playlist",
-            "--no-warnings",
-            "--extractor-args", "youtube:player_client=default,ios",
-            "-o", &output_template.to_string_lossy(),
-            video_url,
-        ])
-        .output()
-        .await
-        .map_err(|e| format!("yt-dlp exécution échouée: {e}"))?;
+    let mut last_error = String::new();
+    for (delay, extra_args) in attempts {
+        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
 
-    if !output.status.success() {
-        let err_msg = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("yt-dlp erreur: {}", err_msg.trim()));
+        let output = hidden_command(exe)
+            .args(["-f", "bestaudio/best", "--no-playlist", "--no-warnings"])
+            .args(extra_args)
+            .arg("-o")
+            .arg(&output_template)
+            .arg(video_url)
+            .output()
+            .await
+            .map_err(|e| format!("Impossible de lancer yt-dlp: {e}"))?;
+
+        if output.status.success() {
+            return Ok(());
+        }
+        last_error = format!("yt-dlp erreur: {}", String::from_utf8_lossy(&output.stderr).trim());
+        if !last_error.contains("HTTP Error 403") {
+            break;
+        }
+        warn!("YouTube returned 403 for {video_id}");
     }
-    Ok(())
+    Err(last_error)
 }
 
 fn find_downloaded_file(dir: &Path, video_id: &str) -> Result<PathBuf, String> {
@@ -282,7 +321,7 @@ fn find_downloaded_file(dir: &Path, video_id: &str) -> Result<PathBuf, String> {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with(video_id) && entry.path().is_file() {
+        if name_str.starts_with(video_id) && !name_str.ends_with(".part") && entry.path().is_file() {
             return Ok(entry.path());
         }
     }

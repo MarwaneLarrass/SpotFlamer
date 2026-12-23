@@ -14,3 +14,4 @@ minisign.zip
 minisign_tmp
 panic.log
 Cargo.toml.minisig
+/dist/

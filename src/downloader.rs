@@ -13,6 +13,8 @@ use tracing::{error, info};
 pub enum ItemPayload {
     Spotify(crate::spotify::TrackInfo),
     YouTube(String),
+    /// Raw user input whose processing failed before any track was known.
+    Input(String),
 }
 
 #[derive(Debug, Clone)]
@@ -45,7 +47,7 @@ impl std::fmt::Display for DownloadStatus {
             Self::Downloading => write!(f, "Téléchargement…"),
             Self::Converting => write!(f, "Conversion MP3…"),
             Self::Tagging => write!(f, "Métadonnées…"),
-            Self::Done => write!(f, "Terminé ✓"),
+            Self::Done => write!(f, "Terminé"),
             Self::Error(e) => write!(f, "Erreur: {e}"),
         }
     }
@@ -107,8 +109,10 @@ pub fn spawn_worker(
                         let semaphore = semaphore.clone();
                         let ctx = ctx.clone();
                         let config = config.clone();
+                        let id_counter = id_counter.clone();
                         let item_id = item.id;
-                        
+                        let Some(payload) = item.payload else { continue };
+
                         // Notify UI that it's queued again
                         let _ = status_tx.send(StatusUpdate {
                             item_id,
@@ -117,18 +121,20 @@ pub fn spawn_worker(
                         });
                         ctx.request_repaint();
 
-                        if let Some(payload) = item.payload {
-                            tokio::spawn(async move {
-                                match payload {
-                                    ItemPayload::Spotify(track) => {
-                                        download_spotify_track(item_id, track, config, status_tx, semaphore, ctx).await;
-                                    }
-                                    ItemPayload::YouTube(url) => {
-                                        download_youtube_direct(item_id, &url, config, status_tx, semaphore, ctx).await;
-                                    }
+                        tokio::spawn(async move {
+                            match payload {
+                                ItemPayload::Spotify(track) => {
+                                    download_spotify_track(item_id, track, config, status_tx, semaphore, ctx).await;
                                 }
-                            });
-                        }
+                                ItemPayload::YouTube(url) => {
+                                    download_youtube_direct(item_id, &url, config, status_tx, semaphore, ctx).await;
+                                }
+                                ItemPayload::Input(input) => {
+                                    // Creates new queue items; the UI dropped the failed one
+                                    process_input(input, config, status_tx, semaphore, id_counter, ctx).await;
+                                }
+                            }
+                        });
                     }
                 }
             }
@@ -158,15 +164,15 @@ async fn process_input(
         let tracks = match link.link_type {
             SpotifyLinkType::Track => match spotify::fetch_track(&link.id).await {
                 Ok(t) => vec![t],
-                Err(e) => { emit_error(&tx, &id_counter, &ctx, &e); return; }
+                Err(e) => { emit_error(&tx, &id_counter, &ctx, &input, &e); return; }
             },
             SpotifyLinkType::Album => match spotify::fetch_album_tracks(&link.id).await {
                 Ok(t) => t,
-                Err(e) => { emit_error(&tx, &id_counter, &ctx, &e); return; }
+                Err(e) => { emit_error(&tx, &id_counter, &ctx, &input, &e); return; }
             },
             SpotifyLinkType::Playlist => match spotify::fetch_playlist_tracks(&link.id).await {
                 Ok(t) => t,
-                Err(e) => { emit_error(&tx, &id_counter, &ctx, &e); return; }
+                Err(e) => { emit_error(&tx, &id_counter, &ctx, &input, &e); return; }
             },
         };
 
@@ -221,7 +227,7 @@ async fn process_input(
     }
 
     // --- Unknown input ---
-    emit_error(&tx, &id_counter, &ctx, "Lien non reconnu. Collez un lien Spotify ou YouTube.");
+    emit_error(&tx, &id_counter, &ctx, &input, "Lien non reconnu. Collez un lien Spotify ou YouTube.");
 }
 
 // ---------------------------------------------------------------------------
@@ -259,6 +265,7 @@ async fn download_spotify_track(
         &track.title,
         expected_secs,
         &out_dir,
+        || send(DownloadStatus::Downloading),
     )
     .await
     {
@@ -370,6 +377,7 @@ fn emit_error(
     tx: &mpsc::UnboundedSender<StatusUpdate>,
     id_counter: &std::sync::atomic::AtomicU64,
     ctx: &egui::Context,
+    input: &str,
     msg: &str,
 ) {
     let id = next_id(id_counter);
@@ -380,7 +388,7 @@ fn emit_error(
             title: "".to_string(),
             artist: "".to_string(),
             album: "".to_string(),
-            payload: None,
+            payload: Some(ItemPayload::Input(input.to_string())),
         }),
     });
     ctx.request_repaint();
@@ -408,18 +416,4 @@ fn sanitize_filename(name: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
-}
-
-impl QueueItem {
-    pub fn status_color(&self) -> egui::Color32 {
-        match &self.status {
-            DownloadStatus::Queued => egui::Color32::from_rgb(150, 150, 150),
-            DownloadStatus::Searching => egui::Color32::from_rgb(100, 160, 255),
-            DownloadStatus::Downloading => egui::Color32::from_rgb(80, 180, 255),
-            DownloadStatus::Converting => egui::Color32::from_rgb(255, 180, 50),
-            DownloadStatus::Tagging => egui::Color32::from_rgb(200, 140, 255),
-            DownloadStatus::Done => egui::Color32::from_rgb(80, 220, 120),
-            DownloadStatus::Error(_) => egui::Color32::from_rgb(255, 80, 80),
-        }
-    }
 }

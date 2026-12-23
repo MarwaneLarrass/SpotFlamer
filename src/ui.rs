@@ -1,536 +1,631 @@
 use crate::config::AppConfig;
-use crate::downloader::{DownloadStatus, QueueItem};
-use egui::{vec2, Align, Color32, CornerRadius, Layout, RichText, Stroke, Vec2};
+use crate::downloader::{DownloadStatus, ItemPayload, QueueItem};
+use egui::{
+    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, Response,
+    RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder,
+};
 
 // ---------------------------------------------------------------------------
-// Color palette — flame / amber theme
+// Palette
 // ---------------------------------------------------------------------------
 
-const BG_DARK: Color32 = Color32::from_rgb(18, 18, 24);
-const BG_PANEL: Color32 = Color32::from_rgb(26, 26, 35);
-const BG_CARD: Color32 = Color32::from_rgb(34, 34, 46);
-const ACCENT: Color32 = Color32::from_rgb(255, 140, 50); // orange
-#[allow(dead_code)]
-const ACCENT_HOVER: Color32 = Color32::from_rgb(255, 170, 80);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 245);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(160, 160, 175);
-const BORDER: Color32 = Color32::from_rgb(50, 50, 65);
+const BG: Color32 = Color32::from_rgb(20, 17, 19);
+const SURFACE: Color32 = Color32::from_rgb(32, 27, 30);
+const SURFACE_HOVER: Color32 = Color32::from_rgb(42, 35, 38);
+const LINE: Color32 = Color32::from_rgb(62, 52, 55);
+const FLAME: Color32 = Color32::from_rgb(255, 128, 56);
+const FLAME_HOVER: Color32 = Color32::from_rgb(255, 154, 92);
+const TEXT: Color32 = Color32::from_rgb(246, 240, 236);
+const TEXT_MUTED: Color32 = Color32::from_rgb(176, 163, 160);
+const OK: Color32 = Color32::from_rgb(104, 211, 145);
+const FAIL: Color32 = Color32::from_rgb(255, 122, 112);
+
+const COLUMN_WIDTH: f32 = 920.0;
+const ROW_HEIGHT: f32 = 64.0;
+const THUMB: f32 = 44.0;
 
 // ---------------------------------------------------------------------------
-// Public draw functions
+// State & actions
 // ---------------------------------------------------------------------------
 
-pub fn draw_ui(
-    ctx: &egui::Context,
-    input_text: &mut String,
-    config: &mut AppConfig,
-    queue: &[QueueItem],
-    settings_open: &mut bool,
-    on_submit: &mut dyn FnMut(),
-    on_open_folder: &mut dyn FnMut(),
-    on_browse_folder: &mut dyn FnMut(),
-    on_clear_done: &mut dyn FnMut(),
-    on_retry_failures: &mut dyn FnMut(),
-) {
-    apply_theme(ctx);
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Filter {
+    #[default]
+    All,
+    Active,
+    Done,
+    Failed,
+}
 
-    egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(BG_DARK).inner_margin(0.0))
-        .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+impl Filter {
+    fn matches(self, status: &DownloadStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Done => *status == DownloadStatus::Done,
+            Self::Failed => matches!(status, DownloadStatus::Error(_)),
+            Self::Active => !matches!(status, DownloadStatus::Done | DownloadStatus::Error(_)),
+        }
+    }
+}
 
-            // Header
-            draw_header(ui, settings_open);
+#[derive(Default)]
+pub struct UiState {
+    pub input: String,
+    pub settings_open: bool,
+    pub filter: Filter,
+}
 
-            ui.add_space(8.0);
-
-            // Search bar
-            draw_search_bar(ui, input_text, on_submit);
-
-            ui.add_space(12.0);
-
-            // Settings panel (collapsible)
-            if *settings_open {
-                draw_settings(ui, config, on_browse_folder);
-                ui.add_space(12.0);
-            }
-
-            // Queue header
-            draw_queue_header(ui, queue, on_open_folder, on_clear_done, on_retry_failures);
-
-            ui.add_space(6.0);
-
-            // Queue items
-            draw_queue(ui, queue);
-        });
+/// What the user asked for during this frame.
+#[derive(Default)]
+pub struct UiActions {
+    pub submit: bool,
+    pub open_folder: bool,
+    pub browse: bool,
+    pub clear_done: bool,
+    pub retry_all: bool,
+    pub retry: Option<u64>,
+    pub remove: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
-// Theme
+// Entry points
 // ---------------------------------------------------------------------------
 
-fn apply_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.panel_fill = BG_DARK;
-    visuals.window_fill = BG_PANEL;
-    visuals.widgets.noninteractive.bg_fill = BG_CARD;
-    visuals.widgets.inactive.bg_fill = BG_CARD;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(45, 45, 60);
-    visuals.widgets.active.bg_fill = ACCENT;
-    visuals.selection.bg_fill = ACCENT.linear_multiply(0.3);
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    ctx.set_visuals(visuals);
+pub fn apply_theme(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.override_text_color = Some(TEXT);
+    v.panel_fill = BG;
+    v.window_fill = SURFACE;
+    v.window_stroke = Stroke::new(1.0_f32, LINE);
+    v.selection.bg_fill = FLAME.gamma_multiply(0.35);
+    v.selection.stroke = Stroke::new(1.0_f32, FLAME);
+    for (w, fill) in [
+        (&mut v.widgets.inactive, SURFACE_HOVER),
+        (&mut v.widgets.hovered, LINE),
+        (&mut v.widgets.active, LINE),
+        (&mut v.widgets.open, LINE),
+    ] {
+        w.bg_fill = fill;
+        w.weak_bg_fill = fill;
+        w.bg_stroke = Stroke::NONE;
+        w.corner_radius = CornerRadius::same(8);
+        w.expansion = 0.0;
+    }
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
+    ctx.set_visuals(v);
+}
+
+pub fn draw_ui(
+    ctx: &egui::Context,
+    state: &mut UiState,
+    config: &mut AppConfig,
+    queue: &[QueueItem],
+) -> UiActions {
+    let mut actions = UiActions::default();
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(BG))
+        .show(ctx, |ui| {
+            // Centered column, so rows stay readable on wide windows
+            let avail = ui.available_rect_before_wrap();
+            let width = (avail.width() - 40.0).min(COLUMN_WIDTH);
+            let column = Rect::from_min_size(
+                pos2(avail.center().x - width / 2.0, avail.top() + 16.0),
+                vec2(width, avail.height() - 16.0),
+            );
+            ui.scope_builder(UiBuilder::new().max_rect(column), |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                ui.spacing_mut().button_padding = vec2(12.0, 7.0);
+
+                draw_header(ui, state, &mut actions);
+                ui.add_space(16.0);
+
+                if state.settings_open {
+                    draw_settings(ui, config, &mut actions);
+                    return;
+                }
+
+                draw_input(ui, state, &mut actions);
+                ui.add_space(16.0);
+
+                if queue.is_empty() {
+                    draw_empty(ui);
+                } else {
+                    draw_overview(ui, state, queue, &mut actions);
+                    ui.add_space(12.0);
+                    draw_queue(ui, state.filter, queue, &mut actions);
+                }
+            });
+        });
+
+    actions
 }
 
 // ---------------------------------------------------------------------------
 // Header
 // ---------------------------------------------------------------------------
 
-fn draw_header(ui: &mut egui::Ui, settings_open: &mut bool) {
-    egui::Frame::new()
-        .fill(BG_PANEL)
-        .inner_margin(egui::Margin::symmetric(20, 14))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("🔥 SpotFlamer")
-                        .size(22.0)
-                        .color(ACCENT)
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new("Music Downloader")
-                        .size(13.0)
-                        .color(TEXT_SECONDARY),
-                );
+fn draw_header(ui: &mut Ui, state: &mut UiState, actions: &mut UiActions) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("🔥").size(22.0).color(FLAME));
+        ui.label(RichText::new("SpotFlamer").size(22.0));
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let gear_text = if *settings_open { "⚙ Fermer" } else { "⚙ Paramètres" };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(gear_text).size(13.0).color(TEXT_SECONDARY),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(6)),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        *settings_open = !*settings_open;
-                    }
-                });
-            });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let label = if state.settings_open { "Retour" } else { "Paramètres" };
+            if button(ui, label).clicked() {
+                state.settings_open = !state.settings_open;
+            }
+            if button(ui, "Ouvrir le dossier").clicked() {
+                actions.open_folder = true;
+            }
         });
+    });
 }
 
 // ---------------------------------------------------------------------------
-// Search bar
+// Link input
 // ---------------------------------------------------------------------------
 
-fn draw_search_bar(ui: &mut egui::Ui, input_text: &mut String, on_submit: &mut dyn FnMut()) {
+fn draw_input(ui: &mut Ui, state: &mut UiState, actions: &mut UiActions) {
+    let input_id = ui.make_persistent_id("link_input");
+    let focused = ui.memory(|m| m.has_focus(input_id));
+
     egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(20, 0))
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, if focused { FLAME } else { LINE }))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin { left: 16, right: 6, top: 6, bottom: 6 })
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let available = ui.available_width() - 110.0;
-                let response = ui.add_sized(
-                    vec2(available, 38.0),
-                    egui::TextEdit::singleline(input_text)
-                        .hint_text("🔗 Collez un lien Spotify ou YouTube…")
-                        .font(egui::TextStyle::Body)
-                        .margin(Vec2::new(12.0, 10.0)),
-                );
+            let size = vec2(ui.available_width(), 40.0);
+            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                let ready = !state.input.trim().is_empty();
+                let submit = primary_button(ui, "Télécharger", ready).clicked();
 
-                let enter_pressed = response.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-                ui.add_space(8.0);
-
-                let btn = ui.add_sized(
-                    vec2(100.0, 38.0),
-                    egui::Button::new(
-                        RichText::new("⬇ Télécharger").size(14.0).color(BG_DARK).strong(),
-                    )
-                    .fill(ACCENT)
-                    .corner_radius(CornerRadius::same(8)),
-                );
-
-                // Hover effect
-                if btn.hovered() {
-                    ui.ctx().output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
-                }
-
-                if (btn.clicked() || enter_pressed) && !input_text.trim().is_empty() {
-                    on_submit();
-                }
-            });
-        });
-}
-
-// ---------------------------------------------------------------------------
-// Settings panel
-// ---------------------------------------------------------------------------
-
-fn draw_settings(ui: &mut egui::Ui, config: &mut AppConfig, on_browse_folder: &mut dyn FnMut()) {
-    egui::Frame::new()
-        .fill(BG_PANEL)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(16))
-        .outer_margin(egui::Margin::symmetric(20, 0))
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .show(ui, |ui| {
-            ui.label(RichText::new("Paramètres").size(15.0).color(ACCENT).strong());
-            ui.add_space(10.0);
-
-            // Output folder
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Dossier :").size(13.0).color(TEXT_SECONDARY));
-                ui.add_space(8.0);
-                let dir_str = config.output_dir.to_string_lossy().to_string();
-                ui.label(
-                    RichText::new(if dir_str.len() > 50 {
-                        format!("…{}", &dir_str[dir_str.len() - 48..])
-                    } else {
-                        dir_str
-                    })
-                    .size(13.0)
-                    .color(TEXT_PRIMARY),
-                );
-                ui.add_space(8.0);
                 if ui
-                    .add(
-                        egui::Button::new(RichText::new("Parcourir…").size(12.0))
-                            .corner_radius(CornerRadius::same(6)),
-                    )
+                    .add(egui::Button::new("Coller").min_size(vec2(0.0, 40.0)))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    on_browse_folder();
-                }
-            });
-
-            ui.add_space(8.0);
-
-            // Track number toggle
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Numéro de piste dans le nom :")
-                        .size(13.0)
-                        .color(TEXT_SECONDARY),
-                );
-                ui.add_space(8.0);
-                ui.add(toggle_switch(&mut config.add_track_number));
-            });
-
-            ui.add_space(8.0);
-
-            // Subfolder toggle
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Sous-dossier par album/playlist :")
-                        .size(13.0)
-                        .color(TEXT_SECONDARY),
-                );
-                ui.add_space(8.0);
-                ui.add(toggle_switch(&mut config.create_subfolder));
-            });
-
-            ui.add_space(8.0);
-
-            // Audio quality settings
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Qualité audio (MP3) :")
-                        .size(13.0)
-                        .color(TEXT_SECONDARY),
-                );
-                ui.add_space(8.0);
-
-                egui::ComboBox::from_id_salt("quality_combo")
-                    .selected_text(format!("{} kbps", config.audio_quality))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut config.audio_quality, "320".to_string(), "320 kbps (Maximum)");
-                        ui.selectable_value(&mut config.audio_quality, "256".to_string(), "256 kbps (Excellente)");
-                        ui.selectable_value(&mut config.audio_quality, "192".to_string(), "192 kbps (Standard)");
-                        ui.selectable_value(&mut config.audio_quality, "128".to_string(), "128 kbps (Éco)");
-                    });
-
-                ui.add_space(16.0);
-                
-                ui.label(
-                    RichText::new("Forcer la qualité :")
-                        .size(13.0)
-                        .color(TEXT_SECONDARY),
-                ).on_hover_text("Si activé : Force l'encodage au bitrate choisi (augmente la taille si la source est inférieure).\nSi désactivé : Garde la qualité maximale d'origine de la source (recommandé).");
-                ui.add_space(8.0);
-                ui.add(toggle_switch(&mut config.force_quality))
-                    .on_hover_text("Désactiver pour optimiser la taille tout en gardant la qualité d'origine.");
-            });
-
-        });
-}
-
-// ---------------------------------------------------------------------------
-// Queue header
-// ---------------------------------------------------------------------------
-
-fn draw_queue_header(
-    ui: &mut egui::Ui,
-    queue: &[QueueItem],
-    on_open_folder: &mut dyn FnMut(),
-    on_clear_done: &mut dyn FnMut(),
-    on_retry_failures: &mut dyn FnMut(),
-) {
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(20, 0))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let done_count = queue
-                    .iter()
-                    .filter(|q| q.status == DownloadStatus::Done)
-                    .count();
-                let total = queue.len();
-
-                ui.label(
-                    RichText::new(format!("File d'attente ({total})"))
-                        .size(14.0)
-                        .color(TEXT_PRIMARY)
-                        .strong(),
-                );
-
-                if done_count > 0 {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(format!("{done_count} terminé(s)"))
-                            .size(12.0)
-                            .color(Color32::from_rgb(80, 220, 120)),
-                    );
+                    ui.memory_mut(|m| m.request_focus(input_id));
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                 }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !queue.is_empty() {
-                        let error_count = queue.iter().filter(|q| matches!(q.status, DownloadStatus::Error(_))).count();
-                        if error_count > 0 {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("🔄 Réessayer échecs ({error_count})"))
-                                            .size(12.0)
-                                            .color(Color32::from_rgb(255, 100, 100)),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .clicked()
-                            {
-                                on_retry_failures();
-                            }
-                        }
+                let response = ui.add_sized(
+                    vec2(ui.available_width(), 24.0),
+                    egui::TextEdit::singleline(&mut state.input)
+                        .id(input_id)
+                        .frame(false)
+                        .font(FontId::proportional(15.0))
+                        .hint_text(
+                            RichText::new("Collez un lien Spotify ou YouTube")
+                                .size(15.0)
+                                .color(TEXT_MUTED),
+                        ),
+                );
+                let enter =
+                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("🗑 Effacer terminés")
-                                        .size(12.0)
-                                        .color(TEXT_SECONDARY),
-                                )
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE),
-                            )
-                            .clicked()
-                        {
-                            on_clear_done();
-                        }
-                    }
-
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("📂 Ouvrir dossier")
-                                    .size(12.0)
-                                    .color(TEXT_SECONDARY),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
-                        )
-                        .clicked()
-                    {
-                        on_open_folder();
-                    }
-                });
+                actions.submit = ready && (submit || enter);
             });
         });
 }
 
-// ---------------------------------------------------------------------------
-// Queue list
-// ---------------------------------------------------------------------------
-
-fn draw_queue(ui: &mut egui::Ui, queue: &[QueueItem]) {
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(20, 0))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if queue.is_empty() {
-                        ui.add_space(40.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("Aucun téléchargement en cours")
-                                    .size(14.0)
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Collez un lien Spotify ou YouTube ci-dessus")
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(100, 100, 115)),
-                            );
-                        });
-                    }
-
-                    for item in queue {
-                        draw_queue_item(ui, item);
-                        ui.add_space(4.0);
-                    }
-                });
-        });
+fn draw_empty(ui: &mut Ui) {
+    ui.add_space((ui.available_height() * 0.28).max(12.0));
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new("🔥").size(44.0).color(FLAME));
+        ui.add_space(12.0);
+        ui.label(RichText::new("Quelle musique voulez-vous ?").size(20.0));
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Titre, album ou playlist Spotify, ou vidéo YouTube.")
+                .size(14.0)
+                .color(TEXT_MUTED),
+        );
+    });
 }
 
-fn draw_queue_item(ui: &mut egui::Ui, item: &QueueItem) {
-    let status_color = item.status_color();
+// ---------------------------------------------------------------------------
+// Overview: overall progress + filters
+// ---------------------------------------------------------------------------
 
-    egui::Frame::new()
-        .fill(BG_CARD)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(12))
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                // Status indicator dot
-                let (rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(rect.center(), 4.0, status_color);
+fn draw_overview(ui: &mut Ui, state: &mut UiState, queue: &[QueueItem], actions: &mut UiActions) {
+    let count = |f: Filter| queue.iter().filter(|q| f.matches(&q.status)).count();
+    let total = queue.len();
+    let (active, done, failed) = (count(Filter::Active), count(Filter::Done), count(Filter::Failed));
 
-                ui.add_space(8.0);
-
-                // Track info
-                ui.vertical(|ui| {
-                    let title_display = if item.title.is_empty() {
-                        "Sans titre".to_string()
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 32.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            let plural = if done > 1 { "s" } else { "" };
+            ui.label(RichText::new(format!("{done} sur {total} terminé{plural}")).size(16.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if failed > 0 {
+                    let label = if failed == 1 {
+                        "Réessayer l'échec".to_string()
                     } else {
-                        item.title.clone()
+                        format!("Réessayer les {failed} échecs")
                     };
-
-                    ui.label(
-                        RichText::new(&title_display)
-                            .size(13.5)
-                            .color(TEXT_PRIMARY)
-                            .strong(),
-                    );
-
-                    let mut subtitle_parts = Vec::new();
-                    if !item.artist.is_empty() {
-                        subtitle_parts.push(item.artist.clone());
-                    }
-                    if !item.album.is_empty() {
-                        subtitle_parts.push(item.album.clone());
-                    }
-                    if !subtitle_parts.is_empty() {
-                        ui.label(
-                            RichText::new(&subtitle_parts.join(" • "))
-                                .size(12.0)
-                                .color(TEXT_SECONDARY),
-                        );
-                    }
-                });
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // Spinner for active states
-                    let is_active = matches!(
-                        item.status,
-                        DownloadStatus::Searching
-                            | DownloadStatus::Downloading
-                            | DownloadStatus::Converting
-                            | DownloadStatus::Tagging
-                    );
-
-                    if is_active {
-                        ui.spinner();
-                        ui.add_space(6.0);
-                    }
-
-                    ui.label(
-                        RichText::new(item.status.to_string())
-                            .size(12.0)
-                            .color(status_color),
-                    );
-                });
+                    actions.retry_all = button(ui, &label).clicked();
+                }
+                if done > 0 {
+                    actions.clear_done = button(ui, "Retirer les terminés").clicked();
+                }
             });
+        },
+    );
+    ui.add_space(10.0);
 
-            // Progress bar for active downloads
-            if matches!(
-                item.status,
-                DownloadStatus::Searching
-                    | DownloadStatus::Downloading
-                    | DownloadStatus::Converting
-                    | DownloadStatus::Tagging
-            ) {
-                ui.add_space(6.0);
-                let progress = match item.status {
-                    DownloadStatus::Searching => 0.15,
-                    DownloadStatus::Downloading => 0.45,
-                    DownloadStatus::Converting => 0.75,
-                    DownloadStatus::Tagging => 0.9,
-                    _ => 0.0,
-                };
-                let bar = egui::ProgressBar::new(progress)
-                    .fill(status_color.linear_multiply(0.7))
-                    .animate(true);
-                ui.add(bar);
+    // Overall bar: finished, then failed
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    let radius = CornerRadius::same(3);
+    ui.painter().rect_filled(bar, radius, SURFACE_HOVER);
+    let done_t = ui.ctx().animate_value_with_time(
+        ui.id().with("done_bar"),
+        done as f32 / total as f32,
+        0.3,
+    );
+    let done_x = bar.left() + bar.width() * done_t;
+    let fail_x = (done_x + bar.width() * failed as f32 / total as f32).min(bar.right());
+    if failed > 0 {
+        ui.painter()
+            .rect_filled(Rect::from_min_max(bar.min, pos2(fail_x, bar.bottom())), radius, FAIL);
+    }
+    if done > 0 {
+        ui.painter()
+            .rect_filled(Rect::from_min_max(bar.min, pos2(done_x, bar.bottom())), radius, OK);
+    }
+    ui.add_space(12.0);
 
-                // Request repaint for animation
-                ui.ctx().request_repaint();
+    ui.horizontal(|ui| {
+        for (filter, label, n) in [
+            (Filter::All, "Tous", total),
+            (Filter::Active, "En cours", active),
+            (Filter::Done, "Terminés", done),
+            (Filter::Failed, "Échecs", failed),
+        ] {
+            let selected = state.filter == filter;
+            let text = RichText::new(format!("{label} {n}"))
+                .size(13.0)
+                .color(if selected { TEXT } else { TEXT_MUTED });
+            let fill = if selected { SURFACE_HOVER } else { Color32::TRANSPARENT };
+            if ui
+                .add(egui::Button::new(text).fill(fill))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                state.filter = filter;
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Queue
+// ---------------------------------------------------------------------------
+
+fn draw_queue(ui: &mut Ui, filter: Filter, queue: &[QueueItem], actions: &mut UiActions) {
+    let items: Vec<&QueueItem> = queue.iter().filter(|q| filter.matches(&q.status)).collect();
+
+    if items.is_empty() {
+        ui.add_space(32.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("Rien à afficher ici").size(14.0).color(TEXT_MUTED));
+        });
+        return;
+    }
+
+    ui.spacing_mut().item_spacing.y = 6.0;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show_rows(ui, ROW_HEIGHT, items.len(), |ui, range| {
+            for item in &items[range] {
+                draw_row(ui, item, actions);
             }
         });
 }
 
-// ---------------------------------------------------------------------------
-// Custom toggle switch widget
-// ---------------------------------------------------------------------------
+fn draw_row(ui: &mut Ui, item: &QueueItem, actions: &mut UiActions) {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
+    let fill = if response.contains_pointer() { SURFACE_HOVER } else { SURFACE };
+    ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
 
-fn toggle_switch(on: &mut bool) -> impl egui::Widget + '_ {
-    move |ui: &mut egui::Ui| {
-        let desired_size = vec2(36.0, 20.0);
-        let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+    let inner = rect.shrink2(vec2(10.0, 10.0));
+    let thumb = Rect::from_min_size(inner.min, vec2(THUMB, THUMB));
+    draw_thumbnail(ui, thumb, item);
 
-        if response.clicked() {
-            *on = !*on;
+    let (title, link_only) = match (&item.payload, item.title.is_empty()) {
+        (Some(ItemPayload::Input(input)), _) => (input.as_str(), true),
+        (_, true) => ("Sans titre", false),
+        _ => (item.title.as_str(), false),
+    };
+
+    // Right side: state, then actions
+    let is_error = matches!(item.status, DownloadStatus::Error(_));
+    let right_width = if is_error { 128.0 } else { 140.0 };
+    let right = Rect::from_min_max(pos2(inner.right() - right_width, inner.top()), inner.max);
+    // `new_child` leaves the list cursor alone: the row's space is already allocated
+    {
+        let ui = &mut ui.new_child(
+            UiBuilder::new()
+                .id_salt((item.id, "state"))
+                .max_rect(right)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        match &item.status {
+            DownloadStatus::Done => {
+                if close_button(ui).clicked() {
+                    actions.remove = Some(item.id);
+                }
+                ui.label(RichText::new("Terminé").size(13.0).color(OK));
+                draw_check(ui);
+            }
+            DownloadStatus::Error(_) => {
+                if close_button(ui).clicked() {
+                    actions.remove = Some(item.id);
+                }
+                if button(ui, "Réessayer").clicked() {
+                    actions.retry = Some(item.id);
+                }
+            }
+            status => draw_steps(ui, status),
         }
-
-        let anim_t = ui.ctx().animate_bool_with_time(response.id, *on, 0.15);
-
-        let bg = Color32::from_rgb(
-            (60.0 + 195.0 * anim_t) as u8,
-            (60.0 + 80.0 * anim_t) as u8,
-            (75.0 - 25.0 * anim_t) as u8,
-        );
-
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(10), bg);
-
-        let circle_x = egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), anim_t);
-        ui.painter().circle_filled(
-            egui::pos2(circle_x, rect.center().y),
-            7.0,
-            Color32::WHITE,
-        );
-
-        response
     }
+
+    // Middle: title and subtitle
+    let single_line = !is_error && item.artist.is_empty() && item.album.is_empty();
+    let text_top = inner.top() + if single_line { 12.0 } else { 2.0 };
+    let text = Rect::from_min_max(
+        pos2(thumb.right() + 12.0, text_top),
+        pos2(right.left() - 12.0, inner.bottom()),
+    );
+    {
+        let ui = &mut ui.new_child(UiBuilder::new().id_salt((item.id, "text")).max_rect(text));
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.add(egui::Label::new(RichText::new(title).size(15.0)).truncate());
+
+        if let DownloadStatus::Error(raw) = &item.status {
+            ui.add(
+                egui::Label::new(RichText::new(friendly_error(raw)).size(13.0).color(FAIL))
+                    .truncate(),
+            )
+            .on_hover_text(raw);
+        } else if !link_only && !single_line {
+            let parts: Vec<&str> = [item.artist.as_str(), item.album.as_str()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect();
+            ui.add(
+                egui::Label::new(RichText::new(parts.join(" • ")).size(13.0).color(TEXT_MUTED))
+                    .truncate(),
+            );
+        }
+    }
+}
+
+fn draw_thumbnail(ui: &mut Ui, rect: Rect, item: &QueueItem) {
+    let radius = CornerRadius::same(6);
+    ui.painter().rect_filled(rect, radius, LINE);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "♫",
+        FontId::proportional(20.0),
+        TEXT_MUTED,
+    );
+
+    let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let (url, uv) = match &item.payload {
+        Some(ItemPayload::Spotify(track)) => (track.cover_url.clone(), full),
+        // 16:9 thumbnail, cropped to its central square
+        Some(ItemPayload::YouTube(url)) => (
+            crate::youtube::parse_youtube_url(url)
+                .map(|id| format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")),
+            Rect::from_min_max(pos2(0.21875, 0.0), pos2(0.78125, 1.0)),
+        ),
+        _ => (None, full),
+    };
+    let Some(url) = url else { return };
+
+    let image = egui::Image::new(url)
+        .texture_options(egui::TextureOptions {
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+            ..egui::TextureOptions::LINEAR
+        })
+        .show_loading_spinner(false)
+        .maintain_aspect_ratio(false)
+        .uv(uv)
+        .corner_radius(radius);
+    // Only paint once loaded: offline, the placeholder stays
+    if let Ok(egui::load::TexturePoll::Ready { .. }) = image.load_for_size(ui.ctx(), rect.size()) {
+        image.paint_at(ui, rect);
+    }
+}
+
+/// Current step name above a four-segment indicator.
+fn draw_steps(ui: &mut Ui, status: &DownloadStatus) {
+    let step = match status {
+        DownloadStatus::Searching => 1,
+        DownloadStatus::Downloading => 2,
+        DownloadStatus::Converting => 3,
+        DownloadStatus::Tagging => 4,
+        _ => 0,
+    };
+    let rect = ui.max_rect();
+    let color = if step == 0 { TEXT_MUTED } else { TEXT };
+    ui.painter().text(
+        pos2(rect.right(), rect.center().y - 7.0),
+        Align2::RIGHT_CENTER,
+        status.to_string(),
+        FontId::proportional(13.0),
+        color,
+    );
+
+    let (gap, segment) = (4.0, 24.0);
+    let left = rect.right() - 4.0 * segment - 3.0 * gap;
+    for i in 0..4 {
+        let min = pos2(left + i as f32 * (segment + gap), rect.center().y + 9.0);
+        let color = if i + 1 < step {
+            FLAME
+        } else if i + 1 == step {
+            let pulse = (ui.input(|inp| inp.time) * 4.0).sin() as f32 * 0.3 + 0.7;
+            FLAME.gamma_multiply(pulse)
+        } else {
+            LINE
+        };
+        ui.painter().rect_filled(
+            Rect::from_min_size(min, vec2(segment, 4.0)),
+            CornerRadius::same(2),
+            color,
+        );
+    }
+    if step > 0 {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
+}
+
+/// Turns a raw tool error into something actionable (raw text stays in the tooltip).
+fn friendly_error(raw: &str) -> String {
+    if raw.contains("403") {
+        "YouTube a refusé le téléchargement. Réessayez dans un instant.".into()
+    } else if raw.contains("Impossible de lancer yt-dlp") {
+        "yt-dlp est introuvable. Placez-le à côté de SpotFlamer.".into()
+    } else if raw.contains("Impossible de lancer ffmpeg") {
+        "ffmpeg est introuvable. Placez-le à côté de SpotFlamer.".into()
+    } else {
+        raw.lines().next().unwrap_or("Erreur inconnue").to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+fn draw_settings(ui: &mut Ui, config: &mut AppConfig, actions: &mut UiActions) {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.label(RichText::new("Paramètres").size(20.0));
+        ui.add_space(12.0);
+
+        let folder = config.output_dir.to_string_lossy().to_string();
+        setting(ui, "Dossier de destination", &folder, |ui| {
+            actions.browse = button(ui, "Modifier").clicked();
+        });
+        setting(ui, "Un dossier par album ou playlist", "Range les titres d'un même lien ensemble.", |ui| {
+            toggle(ui, &mut config.create_subfolder);
+        });
+        setting(ui, "Numéro de piste dans le nom", "Exemple : 01 - Artiste - Titre.mp3", |ui| {
+            toggle(ui, &mut config.add_track_number);
+        });
+        setting(
+            ui,
+            "Imposer un débit fixe",
+            "Désactivé, SpotFlamer choisit la meilleure qualité selon la source (recommandé).",
+            |ui| toggle(ui, &mut config.force_quality),
+        );
+        if config.force_quality {
+            setting(ui, "Débit MP3", "Plus il est élevé, plus le fichier est lourd.", |ui| {
+                egui::ComboBox::from_id_salt("quality_combo")
+                    .selected_text(format!("{} kbps", config.audio_quality))
+                    .show_ui(ui, |ui| {
+                        for q in ["320", "256", "192", "128"] {
+                            ui.selectable_value(
+                                &mut config.audio_quality,
+                                q.to_string(),
+                                format!("{q} kbps"),
+                            );
+                        }
+                    });
+            });
+        }
+    });
+}
+
+fn setting(ui: &mut Ui, title: &str, help: &str, control: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(SURFACE)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            let size = vec2(ui.available_width(), 40.0);
+            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                control(ui);
+                ui.add_space(8.0);
+                let rect = ui.available_rect_before_wrap();
+                ui.scope_builder(
+                    UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.add(egui::Label::new(RichText::new(title).size(15.0)).truncate());
+                        ui.add(
+                            egui::Label::new(RichText::new(help).size(13.0).color(TEXT_MUTED))
+                                .truncate(),
+                        );
+                    },
+                );
+            });
+        });
+    ui.add_space(6.0);
+}
+
+// ---------------------------------------------------------------------------
+// Widgets
+// ---------------------------------------------------------------------------
+
+fn button(ui: &mut Ui, label: &str) -> Response {
+    ui.add(egui::Button::new(RichText::new(label).size(13.0)))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.weak_bg_fill = FLAME;
+        w.hovered.weak_bg_fill = FLAME_HOVER;
+        w.active.weak_bg_fill = FLAME_HOVER;
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(RichText::new(label).size(15.0).color(BG)).min_size(vec2(116.0, 40.0)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    })
+    .inner
+}
+
+fn close_button(ui: &mut Ui) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    let color = if response.hovered() { TEXT } else { TEXT_MUTED };
+    let r = Rect::from_center_size(rect.center(), vec2(9.0, 9.0));
+    let stroke = Stroke::new(1.5_f32, color);
+    ui.painter().line_segment([r.left_top(), r.right_bottom()], stroke);
+    ui.painter().line_segment([r.right_top(), r.left_bottom()], stroke);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Retirer de la liste")
+}
+
+fn draw_check(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+    let c = rect.center();
+    let stroke = Stroke::new(2.0_f32, OK);
+    ui.painter().line_segment([c + vec2(-5.0, 0.0), c + vec2(-1.5, 3.5)], stroke);
+    ui.painter().line_segment([c + vec2(-1.5, 3.5), c + vec2(5.0, -4.0)], stroke);
+}
+
+fn toggle(ui: &mut Ui, on: &mut bool) {
+    let (rect, response) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
+    if response.clicked() {
+        *on = !*on;
+    }
+    let t = ui.ctx().animate_bool_with_time(response.id, *on, 0.15);
+    let radius = CornerRadius::same(11);
+    ui.painter().rect_filled(rect, radius, LINE.lerp_to_gamma(FLAME, t));
+    if response.has_focus() {
+        ui.painter()
+            .rect_stroke(rect, radius, Stroke::new(1.0_f32, TEXT), StrokeKind::Outside);
+    }
+    let x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
+    ui.painter().circle_filled(pos2(x, rect.center().y), 8.0, TEXT);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand);
 }
