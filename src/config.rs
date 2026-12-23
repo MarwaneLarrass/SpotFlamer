@@ -4,7 +4,7 @@ use std::path::PathBuf;
 const CONFIG_DIR_NAME: &str = ".spotflamer";
 const CONFIG_FILE_NAME: &str = "config.json";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub output_dir: PathBuf,
     pub add_track_number: bool,

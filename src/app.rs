@@ -1,18 +1,16 @@
 use crate::config::AppConfig;
 use crate::downloader::{
-    DownloadCommand, DownloadStatus, QueueItem, StatusUpdate,
+    DownloadCommand, DownloadStatus, ItemPayload, QueueItem, StatusUpdate,
 };
 use crate::ui;
 use tokio::sync::mpsc;
 
 pub struct SpotFlamerApp {
     config: AppConfig,
-    input_text: String,
-    settings_open: bool,
+    ui: ui::UiState,
     queue: Vec<QueueItem>,
     cmd_tx: mpsc::UnboundedSender<DownloadCommand>,
     status_rx: mpsc::UnboundedReceiver<StatusUpdate>,
-    config_dirty: bool,
 }
 
 impl SpotFlamerApp {
@@ -39,15 +37,15 @@ impl SpotFlamerApp {
             .or_default()
             .insert(0, "Inter".to_owned());
         cc.egui_ctx.set_fonts(fonts);
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        ui::apply_theme(&cc.egui_ctx);
 
         Self {
             config,
-            input_text: String::new(),
-            settings_open: false,
+            ui: ui::UiState::default(),
             queue: Vec::new(),
             cmd_tx,
             status_rx,
-            config_dirty: false,
         }
     }
 
@@ -82,82 +80,73 @@ impl SpotFlamerApp {
             }
         }
     }
+
+    /// Restarts the failed items selected by `select`.
+    fn retry(&mut self, select: impl Fn(&QueueItem) -> bool) {
+        let selected =
+            |q: &QueueItem| matches!(q.status, DownloadStatus::Error(_)) && select(q);
+        let items: Vec<QueueItem> = self.queue.iter().filter(|q| selected(q)).cloned().collect();
+
+        // Unresolved inputs are processed from scratch and come back as new items
+        self.queue
+            .retain(|q| !(selected(q) && matches!(q.payload, Some(ItemPayload::Input(_)))));
+
+        if !items.is_empty() {
+            let _ = self.cmd_tx.send(DownloadCommand::Retry {
+                items,
+                config: self.config.clone(),
+            });
+        }
+    }
 }
 
 impl eframe::App for SpotFlamerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_updates();
 
-        let mut should_submit = false;
-        let mut should_open_folder = false;
-        let mut should_browse = false;
-        let mut should_clear_done = false;
-        let mut should_retry_failures = false;
+        let previous_config = self.config.clone();
+        let actions = ui::draw_ui(ctx, &mut self.ui, &mut self.config, &self.queue);
 
-        ui::draw_ui(
-            ctx,
-            &mut self.input_text,
-            &mut self.config,
-            &self.queue,
-            &mut self.settings_open,
-            &mut || should_submit = true,
-            &mut || should_open_folder = true,
-            &mut || should_browse = true,
-            &mut || should_clear_done = true,
-            &mut || should_retry_failures = true,
-        );
-
-        // Handle deferred actions
-        if should_submit {
-            let input = self.input_text.trim().to_string();
-            if !input.is_empty() {
-                let _ = self.cmd_tx.send(DownloadCommand::ProcessInput {
-                    input,
-                    config: self.config.clone(),
-                });
-                self.input_text.clear();
-            }
+        if actions.submit {
+            let _ = self.cmd_tx.send(DownloadCommand::ProcessInput {
+                input: self.ui.input.trim().to_string(),
+                config: self.config.clone(),
+            });
+            self.ui.input.clear();
+            self.ui.filter = ui::Filter::All;
         }
 
-        if should_open_folder {
+        if actions.open_folder {
+            // The folder only exists after a first download
+            let _ = std::fs::create_dir_all(&self.config.output_dir);
             let _ = open::that(&self.config.output_dir);
         }
 
-        if should_browse {
+        if actions.browse {
             if let Some(path) = rfd::FileDialog::new()
                 .set_directory(&self.config.output_dir)
                 .pick_folder()
             {
                 self.config.output_dir = path;
-                self.config_dirty = true;
             }
         }
 
-        if should_clear_done {
-            self.queue
-                .retain(|q| !matches!(q.status, DownloadStatus::Done | DownloadStatus::Error(_)));
+        if actions.clear_done {
+            self.queue.retain(|q| q.status != DownloadStatus::Done);
         }
 
-        if should_retry_failures {
-            let failures: Vec<QueueItem> = self.queue
-                .iter()
-                .filter(|q| matches!(q.status, DownloadStatus::Error(_)))
-                .cloned()
-                .collect();
-            
-            if !failures.is_empty() {
-                let _ = self.cmd_tx.send(DownloadCommand::Retry {
-                    items: failures,
-                    config: self.config.clone(),
-                });
-            }
+        if let Some(id) = actions.remove {
+            self.queue.retain(|q| q.id != id);
         }
 
-        // Auto-save config when settings panel closes
-        if self.config_dirty || self.settings_open {
-            // Save periodically while settings are open
+        if actions.retry_all {
+            self.retry(|_| true);
+        } else if let Some(id) = actions.retry {
+            self.retry(|q| q.id == id);
+        }
+
+        if self.config != previous_config {
             self.config.save();
-            self.config_dirty = false;
         }
     }
 

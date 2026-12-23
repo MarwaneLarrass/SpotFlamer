@@ -42,7 +42,7 @@ const USER_AGENT: &str =
 pub fn parse_spotify_url(input: &str) -> Option<SpotifyLink> {
     let input = input.trim();
     let re = Regex::new(
-        r"(?:open\.spotify\.com|spotify)[:/](track|album|playlist)[:/]([A-Za-z0-9]+)",
+        r"(?:open\.spotify\.com/(?:intl-[A-Za-z-]+/)?|spotify:)(track|album|playlist)[:/]([A-Za-z0-9]+)",
     )
     .ok()?;
     let caps = re.captures(input)?;
@@ -77,7 +77,7 @@ pub async fn fetch_album_tracks(id: &str) -> Result<Vec<TrackInfo>, String> {
     let entity = v.pointer("/props/pageProps/state/data/entity").ok_or_else(|| "Données introuvables".to_string())?;
 
     let album_name = entity["title"].as_str().or(entity["name"].as_str()).unwrap_or("").to_string();
-    let cover_url = entity["coverArt"]["sources"][0]["url"].as_str().map(|s| s.to_string());
+    let cover_url = extract_cover_url(entity);
 
     let track_list = entity["trackList"].as_array();
     
@@ -120,7 +120,7 @@ pub async fn fetch_playlist_tracks(id: &str) -> Result<Vec<TrackInfo>, String> {
     let v: serde_json::Value = serde_json::from_str(&json_str).map_err(|e| format!("Parse JSON erreur: {e}"))?;
     let entity = v.pointer("/props/pageProps/state/data/entity").ok_or_else(|| "Données introuvables".to_string())?;
 
-    let cover_url = entity["coverArt"]["sources"][0]["url"].as_str().map(|s| s.to_string());
+    let cover_url = extract_cover_url(entity);
     let playlist_name = entity["name"].as_str().unwrap_or("Playlist").to_string();
 
     let track_list = entity["trackList"].as_array();
@@ -158,6 +158,21 @@ pub async fn fetch_playlist_tracks(id: &str) -> Result<Vec<TrackInfo>, String> {
 // ---------------------------------------------------------------------------
 // Internal scraping
 // ---------------------------------------------------------------------------
+
+/// Returns the cover URL: `coverArt` when present (playlists), otherwise the
+/// largest `visualIdentity` image (tracks and albums).
+fn extract_cover_url(entity: &serde_json::Value) -> Option<String> {
+    entity["coverArt"]["sources"][0]["url"]
+        .as_str()
+        .or_else(|| {
+            entity["visualIdentity"]["image"]
+                .as_array()?
+                .iter()
+                .max_by_key(|img| img["maxHeight"].as_u64().unwrap_or(0))?["url"]
+                .as_str()
+        })
+        .map(|s| s.to_string())
+}
 
 fn build_client() -> Result<Client, String> {
     Client::builder()
@@ -199,7 +214,7 @@ async fn scrape_track(client: &Client, id: &str) -> Result<TrackInfo, String> {
     let artist = entity["artists"][0]["name"].as_str().unwrap_or("").to_string();
     let duration_ms = entity["duration"].as_u64().unwrap_or(0);
     
-    let cover_url = entity["coverArt"]["sources"][0]["url"].as_str().map(|s| s.to_string());
+    let cover_url = extract_cover_url(entity);
 
     if title.is_empty() {
         return Err(format!("Impossible d'extraire le titre de la piste {id}"));

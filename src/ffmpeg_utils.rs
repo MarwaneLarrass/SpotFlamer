@@ -44,18 +44,16 @@ pub fn get_ffmpeg_path() -> std::path::PathBuf {
 /// Checks that `ffmpeg` is available locally and returns its version string.
 pub async fn check_ffmpeg() -> Result<String, String> {
     let exe = get_ffmpeg_path();
-    if !exe.exists() {
-        return Err(format!(
-            "ffmpeg introuvable à {} — placez ffmpeg(.exe) à côté de l'exécutable SpotFlamer",
-            exe.display()
-        ));
-    }
-
     let output = hidden_command(&exe)
         .arg("-version")
         .output()
         .await
-        .map_err(|e| format!("Impossible de lancer ffmpeg: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "Impossible de lancer ffmpeg ({}): {e} — placez ffmpeg(.exe) à côté de l'exécutable SpotFlamer",
+                exe.display()
+            )
+        })?;
 
     if !output.status.success() {
         return Err("ffmpeg -version a retourné une erreur".into());

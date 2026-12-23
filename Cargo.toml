@@ -8,7 +8,7 @@ description = "Desktop music downloader — Spotify metadata + YouTube audio →
 # GUI
 eframe = "0.31"
 egui = "0.31"
-egui_extras = { version = "0.31", features = ["image"] }
+egui_extras = { version = "0.31", features = ["image", "http"] }
 image = "0.25"
 
 # Async runtime
